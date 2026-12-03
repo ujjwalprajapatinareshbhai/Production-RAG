@@ -1,10 +1,17 @@
+from functools import lru_cache
 
-from sentence_transformers import CrossEncoder
 from app.config import settings
+
 
 _RERANKER_MODEL = settings.reranker_model
 
-_reranker = CrossEncoder(_RERANKER_MODEL)
+
+@lru_cache(maxsize=1)
+def _get_reranker():
+    """Load the CrossEncoder model only when reranking is first requested."""
+    from sentence_transformers import CrossEncoder
+
+    return CrossEncoder(_RERANKER_MODEL)
 
 
 def rerank_chunks(
@@ -22,12 +29,14 @@ def rerank_chunks(
     if not candidates:
         return []
 
+    reranker = _get_reranker()
+
     pairs = [
         (query.strip(), candidate["text"])
         for candidate in candidates
     ]
 
-    scores = _reranker.predict(pairs)
+    scores = reranker.predict(pairs)
 
     reranked = []
 

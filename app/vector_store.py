@@ -1,9 +1,10 @@
+
 import os
 import uuid
 from collections.abc import Sequence
+from functools import lru_cache
 from uuid import UUID
 
-from fastembed import SparseTextEmbedding
 from qdrant_client import QdrantClient, models
 
 from app.config import settings
@@ -16,7 +17,28 @@ VECTOR_SIZE = settings.vector_size
 SPARSE_MODEL_NAME = settings.sparse_model
 
 _client = QdrantClient(url=settings.qdrant_url)
-_sparse_model = SparseTextEmbedding(model_name=SPARSE_MODEL_NAME)
+
+
+@lru_cache(maxsize=1)
+def _get_sparse_model():
+    """Load the BM25 model only when first needed."""
+    from fastembed import SparseTextEmbedding
+
+    return SparseTextEmbedding(model_name=SPARSE_MODEL_NAME)
+
+
+class _LazySparseModel:
+    """Provide sparse embedding methods without eager model loading."""
+
+    def embed(self, texts):
+        return _get_sparse_model().embed(texts)
+
+    def query_embed(self, texts):
+        return _get_sparse_model().query_embed(texts)
+
+
+# Preserve compatibility with existing application code and tests.
+_sparse_model = _LazySparseModel()
 
 
 def initialize_vector_store() -> None:

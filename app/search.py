@@ -40,14 +40,11 @@ def search_documents(
     is_abstract_request = _query_requests_abstract(query)
 
     if is_abstract_request and document_id is not None:
-        print("\n========== DIRECT ABSTRACT RETRIEVAL ==========")
-
         abstract_kwargs = {
             "tenant_id": tenant_id,
             "document_id": document_id,
         }
 
-        # Preserve support for custom Qdrant collections.
         if collection_name is not None:
             abstract_kwargs["collection_name"] = collection_name
 
@@ -55,21 +52,11 @@ def search_documents(
             **abstract_kwargs
         )
 
-        print("Query:", query)
-        print("Abstract chunks found:", len(abstract_chunks))
-
-        for chunk in abstract_chunks:
-            print("Section:", chunk.get("section_type"))
-            print("Pages:", chunk.get("source_pages"))
-
-        print("===============================================\n")
-
         return abstract_chunks[:limit]
 
     # STEP 2: Classify the query for normal hybrid retrieval.
     intent = classify_query_intent(query)
 
-    # Explicit report-summary questions need deeper retrieval.
     is_report_summary = _query_requests_report_summary(query)
 
     retrieval_limit = candidate_limit
@@ -88,38 +75,11 @@ def search_documents(
         "document_id": document_id,
     }
 
-    # Preserve the default collection for existing callers.
     if collection_name is not None:
         retrieval_kwargs["collection_name"] = collection_name
 
     # STEP 3: Retrieve candidates using dense + BM25 + RRF.
     candidates = search_qdrant_hybrid(**retrieval_kwargs)
-
-    # DEBUG 1: Inspect all retrieved candidates.
-    print("\n========== RETRIEVAL DEBUG ==========")
-    print("Query:", query)
-    print("Retrieval limit:", retrieval_limit)
-    print("Total candidates:", len(candidates))
-
-    for index, chunk in enumerate(candidates, start=1):
-        print(
-            f"Candidate {index} | "
-            f"Pages: {chunk.get('source_pages')} | "
-            f"Section: {chunk.get('section_type')} | "
-            f"Text: {(chunk.get('text') or '')[:150].replace(chr(10), ' ')}"
-        )
-
-    print("=====================================\n")
-
-    # DEBUG 2: Inspect the old mixed abstract candidate if present.
-    for chunk in candidates:
-        if chunk.get("source_pages") == [4, 5, 6]:
-            print("\n========== OLD ABSTRACT CANDIDATE FULL TEXT ==========")
-            print("Section:", chunk.get("section_type"))
-            print("Pages:", chunk.get("source_pages"))
-            print("Full text:")
-            print(chunk.get("text"))
-            print("=====================================================\n")
 
     # STEP 4: Rerank candidates using the CrossEncoder.
     ranked_chunks = rerank_chunks(
@@ -127,20 +87,6 @@ def search_documents(
         candidates=candidates,
         limit=retrieval_limit,
     )
-
-    # DEBUG 3: Inspect the top 15 reranked candidates.
-    print("\n========== RERANKING DEBUG ==========")
-    print("Total ranked chunks:", len(ranked_chunks))
-
-    for index, chunk in enumerate(ranked_chunks[:15], start=1):
-        print(
-            f"Rank {index} | "
-            f"Pages: {chunk.get('source_pages')} | "
-            f"Section: {chunk.get('section_type')} | "
-            f"Score: {chunk.get('reranker_score')}"
-        )
-
-    print("=====================================\n")
 
     # STEP 5: Select the final context.
     return select_context(

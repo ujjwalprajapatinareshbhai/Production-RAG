@@ -2,6 +2,7 @@ from uuid import UUID
 
 from fastembed import SparseTextEmbedding
 from qdrant_client import models
+from functools import lru_cache
 
 from app.registry import get_document, list_completed_document_ids
 from app.embeddings import embed_text
@@ -9,7 +10,10 @@ from app.vector_store import COLLECTION_NAME, get_vector_client
 from app.config import settings
 
 
-_sparse_model = SparseTextEmbedding(model_name=settings.sparse_model)
+@lru_cache(maxsize=1)
+def _get_sparse_model():
+    """Load the sparse embedding model only when first needed."""
+    return SparseTextEmbedding(model_name=settings.sparse_model)
 
 
 def search_qdrant_hybrid(
@@ -81,7 +85,8 @@ def search_qdrant_hybrid(
 
     # Generate dense and sparse query vectors.
     dense_vector = embed_text(query)
-    sparse_embedding = next(_sparse_model.query_embed([query]))
+    sparse_model = _get_sparse_model()
+    sparse_embedding = next(sparse_model.query_embed([query]))
 
     sparse_vector = models.SparseVector(
         indices=sparse_embedding.indices.tolist(),

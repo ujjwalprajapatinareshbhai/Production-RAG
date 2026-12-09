@@ -116,10 +116,11 @@ def test_hybrid_retriever_filters_to_completed_documents(monkeypatch):
         "embed_text",
         lambda query: [0.1, 0.2],
     )
+
     monkeypatch.setattr(
         hybrid_module,
-        "_sparse_model",
-        FakeSparseModel(),
+        "_get_sparse_model",
+        lambda: FakeSparseModel(),
     )
     monkeypatch.setattr(
         hybrid_module,

@@ -29,7 +29,7 @@ class Settings(BaseSettings):
 
     # Ollama answer generation
     ollama_host: str = "http://localhost:11434"
-    ollama_model: str = "gemma4:cloud"
+    ollama_model: str = "qwen2.5:3b"
 
     # PostgreSQL
     postgres_host: str = "127.0.0.1"

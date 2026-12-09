@@ -6,6 +6,8 @@ import pytest
 from app.context_selector import (
     classify_query_intent,
     select_context,
+    _select_overview_context,
+    _select_specific_detail_context,
 )
 
 
@@ -154,26 +156,15 @@ def test_specific_detail_preserves_ranking():
         [5],
     ]
 
-def test_classifier_prompt_covers_broad_challenges_as_overview():
+def test_classifier_detects_broad_challenges_without_llm():
     with patch("app.context_selector.ollama.chat") as chat:
-        chat.return_value = mock_ollama_response(
-            '{"intent": "overview"}'
-        )
-
         result = classify_query_intent(
             "What challenges do small software companies face "
             "when improving software quality?"
         )
 
     assert result == "overview"
-    chat.assert_called_once()
-
-    messages = chat.call_args.kwargs["messages"]
-    system_prompt = messages[0]["content"]
-
-    assert "broad challenges" in system_prompt
-    assert "What challenges do small software companies face" in system_prompt
-
+    chat.assert_not_called()
 
 def test_classifier_prompt_distinguishes_specific_detail():
     with patch("app.context_selector.ollama.chat") as chat:
@@ -192,4 +183,108 @@ def test_classifier_prompt_distinguishes_specific_detail():
     system_prompt = messages[0]["content"]
 
     assert "specific_detail" in system_prompt
-    assert "What percentage of developers received formal testing training?" in system_prompt
+    assert (
+       messages[1]["content"]
+       == "What percentage of developers received formal testing training?"
+    )
+
+def test_specific_detail_selects_chunks_within_score_gap():
+    chunks = [
+        {**make_chunk(1), "reranker_score": 5.0},
+        {**make_chunk(2), "reranker_score": 4.8},
+        {**make_chunk(3), "reranker_score": 4.5},
+        {**make_chunk(4), "reranker_score": 2.0},
+        {**make_chunk(5), "reranker_score": 1.0},
+    ]
+
+    result = _select_specific_detail_context(
+        ranked_chunks=chunks,
+        limit=4,
+    )
+
+    assert [chunk["source_pages"] for chunk in result] == [
+        [1],
+        [2],
+        [3],
+    ]
+
+
+def test_specific_detail_falls_back_when_scores_are_missing():
+    chunks = [
+        make_chunk(1),
+        {**make_chunk(2), "reranker_score": None},
+        make_chunk(3),
+        make_chunk(4),
+    ]
+
+    result = _select_specific_detail_context(
+        ranked_chunks=chunks,
+        limit=3,
+    )
+
+    assert [chunk["source_pages"] for chunk in result] == [
+        [1],
+        [2],
+        [3],
+    ]
+
+
+def test_overview_suppresses_duplicate_passages():
+    chunks = [
+        {
+            **make_chunk(1),
+            "text": "software testing process quality improvement",
+        },
+        {
+            **make_chunk(2),
+            "text": "software testing process quality improvement",
+        },
+        {
+            **make_chunk(3),
+            "text": "employee training development management",
+        },
+    ]
+
+    result = _select_overview_context(
+        ranked_chunks=chunks,
+        limit=3,
+    )
+
+    assert [chunk["source_pages"] for chunk in result] == [
+        [1],
+        [3],
+        [2],
+    ]
+
+
+def test_overview_preserves_minimum_context_size():
+    chunks = [
+        {
+            **make_chunk(page),
+            "text": "software testing process quality improvement",
+        }
+        for page in range(1, 5)
+    ]
+
+    result = _select_overview_context(
+        ranked_chunks=chunks,
+        limit=4,
+    )
+
+    assert len(result) == 3
+
+def test_classifier_uses_llm_for_mixed_overview_and_detail_question():
+    query = (
+        "What challenges does the company face, and what percentage "
+        "of developers received formal testing training?"
+    )
+
+    with patch("app.context_selector.ollama.chat") as chat:
+        chat.return_value = mock_ollama_response(
+            '{"intent": "specific_detail"}'
+        )
+
+        result = classify_query_intent(query)
+
+    assert result == "specific_detail"
+    chat.assert_called_once()

@@ -1,9 +1,13 @@
 import json
+from types import SimpleNamespace
+from uuid import uuid4
 
+import app.answer as answer_module
 import pytest
 
 from app.answer import _normalize_generated_answer
 from app.answer import _source_ids_in_answer
+from app.answer import _has_strong_lexical_support
 
 
 def test_normal_json_answer():
@@ -164,3 +168,332 @@ def test_source_ids_ignore_unbracketed_ids():
     assert _source_ids_in_answer(
         "S9 is mentioned in prose, but the evidence is [S1]."
     ) == {"S1"}
+
+
+
+def test_strong_lexical_support_with_exact_evidence():
+    answer = "Company X had eight software developers [S1]."
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "Company X had eight software developers.",
+        }
+    ]
+
+    assert _has_strong_lexical_support(answer, sources) is True
+
+
+def test_strong_lexical_support_with_grouped_citations():
+    answer = (
+        "Company X had eight developers and all had less than "
+        "three years of industry experience [S1, S2]."
+    )
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "Company X had eight developers.",
+        },
+        {
+            "source_id": "S2",
+            "text": (
+                "All developers had less than three years "
+                "of industry experience."
+            ),
+        },
+    ]
+
+    assert _has_strong_lexical_support(answer, sources) is True
+
+
+def test_rejects_answer_with_unsupported_number():
+    answer = "Company X had ten software developers [S1]."
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "Company X had eight software developers.",
+        }
+    ]
+
+    assert _has_strong_lexical_support(answer, sources) is False
+
+
+def test_rejects_valid_paraphrase_from_deterministic_checker():
+    answer = "The testing process is not standardized [S1]."
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "The company has no standard test process.",
+        }
+    ]
+
+    # A semantic paraphrase should not be automatically approved
+    # by this strict lexical checker.
+    assert _has_strong_lexical_support(answer, sources) is False
+
+
+def test_rejects_answer_without_citation():
+    answer = "Company X had eight software developers."
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "Company X had eight software developers.",
+        }
+    ]
+
+    assert _has_strong_lexical_support(answer, sources) is False
+
+
+def test_rejects_unknown_source_id():
+    answer = "Company X had eight software developers [S2]."
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "Company X had eight software developers.",
+        }
+    ]
+
+    assert _has_strong_lexical_support(answer, sources) is False
+
+
+def test_rejects_claim_with_no_lexical_evidence():
+    answer = "Company X received excellent customer satisfaction ratings [S1]."
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "Company X had eight software developers.",
+        }
+    ]
+
+    assert _has_strong_lexical_support(answer, sources) is False
+
+
+def test_rejects_sentence_without_citation_even_if_another_sentence_has_one():
+    answer = (
+        "Company X had eight software developers [S1]. "
+        "The company had excellent customer satisfaction."
+    )
+
+    sources = [
+        {
+            "source_id": "S1",
+            "text": "Company X had eight software developers.",
+        }
+    ]
+
+    assert _has_strong_lexical_support(answer, sources) is False
+
+def test_llm_verification_runs_when_deterministic_check_passes(
+    monkeypatch,
+):
+    generation_response = {
+        "answer": "Company X had eight software developers [S1].",
+        "insufficient_evidence": False,
+    }
+
+    verification_response = {
+        "supported": True,
+        "unsupported_claims": [],
+    }
+
+    class FakeOllamaClient:
+        def __init__(self):
+            self.call_count = 0
+
+        def chat(self, **kwargs):
+            self.call_count += 1
+
+            if self.call_count == 1:
+                content = json.dumps(generation_response)
+            else:
+                content = json.dumps(verification_response)
+
+            return SimpleNamespace(
+                message=SimpleNamespace(content=content)
+            )
+
+    fake_client = FakeOllamaClient()
+
+    monkeypatch.setattr(
+        answer_module,
+        "search_documents",
+        lambda **kwargs: [
+            {
+                "text": (
+                    "Company X had eight software developers."
+                ),
+                "filename": "company-report.pdf",
+                "document_id": "document-1",
+                "source_pages": [1],
+                "chunk_id": "chunk-1",
+            }
+        ],
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_create_ollama_client",
+        lambda: fake_client,
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_has_strong_lexical_support",
+        lambda **kwargs: True,
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_log_ollama_metrics",
+        lambda *args, **kwargs: None,
+    )
+
+    result = answer_module.answer_question(
+        tenant_id=uuid4(),
+        query="How many software developers did Company X have?",
+    )
+
+    assert fake_client.call_count == 2
+    assert result["insufficient_evidence"] is False
+    assert result["answer"] == generation_response["answer"]
+
+def test_llm_verification_runs_when_deterministic_check_fails(
+    monkeypatch,
+):
+    generation_response = {
+        "answer": "Company X had eight software developers [S1].",
+        "insufficient_evidence": False,
+    }
+
+    verification_response = {
+        "supported": True,
+        "unsupported_claims": [],
+    }
+
+    class FakeOllamaClient:
+        def __init__(self):
+            self.call_count = 0
+
+        def chat(self, **kwargs):
+            self.call_count += 1
+
+            if self.call_count == 1:
+                content = json.dumps(generation_response)
+            else:
+                content = json.dumps(verification_response)
+
+            return SimpleNamespace(
+                message=SimpleNamespace(content=content)
+            )
+
+    fake_client = FakeOllamaClient()
+
+    monkeypatch.setattr(
+        answer_module,
+        "search_documents",
+        lambda **kwargs: [
+            {
+                "text": "Company X had eight software developers.",
+                "filename": "company-report.pdf",
+                "document_id": "document-1",
+                "source_pages": [1],
+                "chunk_id": "chunk-1",
+            }
+        ],
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_create_ollama_client",
+        lambda: fake_client,
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_has_strong_lexical_support",
+        lambda **kwargs: False,
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_log_ollama_metrics",
+        lambda *args, **kwargs: None,
+    )
+
+    result = answer_module.answer_question(
+        tenant_id=uuid4(),
+        query="How many software developers did Company X have?",
+    )
+
+    assert fake_client.call_count == 2
+    assert result["insufficient_evidence"] is False
+    assert result["answer"] == generation_response["answer"]
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        'Company X had eight developers [S1].',
+        'Company X had eight developers [S1]',
+        'Company X had eight developers [S1]."',
+        'Company X had eight developers [S1].)',
+        'Company X had eight developers [S1, S2].',
+    ],
+)
+def test_accepts_valid_citation_endings(answer):
+    assert answer_module._has_valid_citations(
+        answer,
+        {"S1", "S2"},
+    ) is True
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Company X had eight developers.",
+        "Company X had eight developers [S1] more text.",
+        "Company X had eight developers [S3].",
+    ],
+)
+def test_rejects_invalid_citation_endings(answer):
+    assert answer_module._has_valid_citations(
+        answer,
+        {"S1", "S2"},
+    ) is False
+
+def test_answer_sentences_splits_lowercase_sentence_starts():
+    answer = (
+        "Company X had eight developers [S1]. "
+        "the company had no formal testing process [S2]."
+    )
+
+    sentences = answer_module._answer_sentences(answer)
+
+    assert len(sentences) == 2
+
+
+def test_answer_sentences_handles_newlines():
+    answer = (
+        "Company X had eight developers [S1].\n"
+        "The company had no formal testing process [S2]."
+    )
+
+    sentences = answer_module._answer_sentences(answer)
+
+    assert len(sentences) == 2
+
+
+def test_answer_sentences_does_not_split_after_abbreviation():
+    answer = (
+        "The company used e.g. manual testing [S1]. "
+        "The process was inefficient [S2]."
+    )
+
+    sentences = answer_module._answer_sentences(answer)
+
+    assert len(sentences) == 2

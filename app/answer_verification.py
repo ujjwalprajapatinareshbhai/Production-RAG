@@ -201,22 +201,9 @@ def _build_verification_context(
     sources: list[dict],
     cited_ids: set[str],
 ) -> str:
-    """
-    Build a compact verification context.
+    """Build compact verification context from evidence relevant to each claim."""
 
-    For each cited source:
-      1. Find the answer sentences citing that source.
-      2. Score the source's individual sentences against those claims.
-      3. Keep the strongest matching evidence sentences.
-      4. Include neighboring sentences for context.
-      5. Fall back to the complete passage if matching fails.
-
-    Original source text is not modified.
-    """
-
-    answer_sentences = _answer_sentences(answer)
-
-    selected_context_parts = []
+    verification_parts = []
 
     for source in sources:
         source_id = source.get("source_id")
@@ -224,149 +211,171 @@ def _build_verification_context(
         if source_id not in cited_ids:
             continue
 
-        source_text = source.get("text", "")
+        source_text = (source.get("text") or "").strip()
 
-        if not isinstance(source_text, str) or not source_text.strip():
+        if not source_text:
             continue
 
         relevant_answer_sentences = []
 
-        for answer_sentence in answer_sentences:
-            sentence_citations = set()
+        # Find every answer sentence that cites this source.
+        for sentence in _answer_sentences(answer):
+            citation_matches = list(
+                CITATION_GROUP_PATTERN.finditer(sentence)
+            )
 
-            for match in CITATION_GROUP_PATTERN.finditer(
-                answer_sentence
-            ):
-                sentence_citations.update(
-                    re.findall(r"S\d+", match.group(1))
+            if not citation_matches:
+                continue
+
+            cited_source_ids = set()
+
+            for citation_match in citation_matches:
+                cited_source_ids.update(
+                    re.findall(r"S\d+", citation_match.group(0))
                 )
 
-            if source_id in sentence_citations:
-                clean_sentence = CITATION_GROUP_PATTERN.sub(
-                    "",
-                    answer_sentence,
-                )
+            if source_id not in cited_source_ids:
+                continue
 
-                answer_tokens = _evidence_tokens(clean_sentence)
+            claim_text = CITATION_GROUP_PATTERN.sub("", sentence).strip()
+            claim_tokens = _evidence_tokens(claim_text)
 
-                if answer_tokens:
-                    relevant_answer_sentences.append(answer_tokens)
+            if claim_tokens:
+                relevant_answer_sentences.append(claim_tokens)
 
         evidence_sentences = _split_evidence_sentences(source_text)
 
         if not evidence_sentences or not relevant_answer_sentences:
+            logger.warning(
+                "Full-source fallback for %s: evidence_sentences=%d, "
+                "relevant_answer_sentences=%d",
+                source_id,
+                len(evidence_sentences),
+                len(relevant_answer_sentences),
+            )
+
             if VERIFICATION_FALLBACK_TO_FULL_SOURCE:
                 selected_text = source_text
             else:
                 continue
 
         else:
-            scored_sentences = []
+            evidence_token_sets = [
+                _evidence_tokens(sentence)
+                for sentence in evidence_sentences
+            ]
 
-            for index, evidence_sentence in enumerate(
-                evidence_sentences
-            ):
-                evidence_tokens = _evidence_tokens(evidence_sentence)
+            # Rank evidence separately for every answer claim.
+            claim_matches = []
 
-                if not evidence_tokens:
-                    continue
+            for claim_tokens in relevant_answer_sentences:
+                scored_sentences = []
 
-                best_score = 0.0
+                for index, evidence_tokens in enumerate(
+                    evidence_token_sets
+                ):
+                    if not evidence_tokens:
+                        continue
 
-                for answer_tokens in relevant_answer_sentences:
-                    overlap = answer_tokens.intersection(evidence_tokens)
+                    overlap = claim_tokens.intersection(evidence_tokens)
 
-                    score = len(overlap) / len(answer_tokens)
+                    if not overlap:
+                        continue
 
-                    if score > best_score:
-                        best_score = score
+                    score = len(overlap) / len(claim_tokens)
 
-                if best_score > 0:
-                    scored_sentences.append(
-                        (index, best_score)
-                    )
+                    scored_sentences.append((score, index))
 
-            scored_sentences.sort(
-                key=lambda item: (-item[1], item[0])
-            )
+                scored_sentences.sort(
+                    key=lambda item: item[0],
+                    reverse=True,
+                )
 
-            anchor_indices = {
+                claim_matches.append(scored_sentences)
+
+            # Every claim must have at least one matching evidence sentence.
+            unmatched_claims = [
                 index
-                for index, _ in scored_sentences[
-                    :VERIFICATION_MAX_ANCHOR_SENTENCES
-                ]
-            }
+                for index, matches in enumerate(claim_matches)
+                if not matches
+            ]
 
-            if not anchor_indices:
+            if unmatched_claims:
+                logger.warning(
+                    "Full-source fallback for %s: "
+                    "%d answer claims have no lexical evidence match.",
+                    source_id,
+                    len(unmatched_claims),
+                )
+
                 if VERIFICATION_FALLBACK_TO_FULL_SOURCE:
                     selected_text = source_text
                 else:
                     continue
 
             else:
-                selected_indices = set(anchor_indices)
+                selected_indices = set()
 
-                for index in anchor_indices:
+                # First, select the strongest sentence for every claim.
+                for matches in claim_matches:
+                    selected_indices.add(matches[0][1])
+
+                # Then add additional evidence sentences, up to the limit.
+                while len(selected_indices) < VERIFICATION_MAX_ANCHOR_SENTENCES:
+                    added_sentence = False
+
+                    for matches in claim_matches:
+                        for _, index in matches:
+                            if index not in selected_indices:
+                                selected_indices.add(index)
+                                added_sentence = True
+                                break
+
+                        if len(selected_indices) >= VERIFICATION_MAX_ANCHOR_SENTENCES:
+                            break
+
+                    if not added_sentence:
+                        break
+
+                # Include neighboring sentences for useful context.
+                expanded_indices = set(selected_indices)
+
+                for index in selected_indices:
                     for offset in range(
-                        -VERIFICATION_NEIGHBOR_SENTENCES,
+                        1,
                         VERIFICATION_NEIGHBOR_SENTENCES + 1,
                     ):
-                        neighbor_index = index + offset
+                        previous_index = index - offset
+                        next_index = index + offset
 
-                        if 0 <= neighbor_index < len(evidence_sentences):
-                            selected_indices.add(neighbor_index)
+                        if previous_index >= 0:
+                            expanded_indices.add(previous_index)
+
+                        if next_index < len(evidence_sentences):
+                            expanded_indices.add(next_index)
 
                 selected_text = "\n".join(
                     evidence_sentences[index]
-                    for index in sorted(selected_indices)
-                )
-
-                selected_evidence_tokens = _evidence_tokens(selected_text)
-
-                all_answer_tokens = set().union(
-                    *relevant_answer_sentences
-                )
-
-                covered_tokens = all_answer_tokens.intersection(
-                    selected_evidence_tokens
-                )
-
-                coverage_ratio = (
-                    len(covered_tokens) / len(all_answer_tokens)
-                    if all_answer_tokens
-                    else 1.0
+                    for index in sorted(expanded_indices)
                 )
 
                 logger.info(
-                    "Evidence coverage for %s: %.1f%%",
+                    "Evidence selection for %s: claims=%d, "
+                    "anchor_sentences=%d, selected_sentences=%d, "
+                    "total_sentences=%d",
                     source_id,
-                    coverage_ratio * 100,
-                )
-
-                if coverage_ratio < 0.70:
-                    if VERIFICATION_FALLBACK_TO_FULL_SOURCE:
-                        selected_text = source_text
-                        logger.info(
-                            "Using full source %s because evidence coverage "
-                            "was below 70%%.",
-                            source_id,
-                        )
-
-                logger.info(
-                    "Evidence extraction for %s: "
-                    "%d original sentences, %d selected sentences, "
-                    "%d matching anchors.",
-                    source_id,
-                    len(evidence_sentences),
+                    len(relevant_answer_sentences),
                     len(selected_indices),
-                    len(anchor_indices),
+                    len(expanded_indices),
+                    len(evidence_sentences),
                 )
 
-        selected_context_parts.append(
-            f"[{source_id}]\n"
-            f"Filename: {source.get('filename')}\n"
-            f"PDF pages: {source.get('pages')}\n"
+        filename = source.get("filename", "Unknown")
+        pages = source.get("pages", "Unknown")
+
+        verification_parts.append(
+            f"[{source_id}] {filename} (pages: {pages})\n"
             f"Relevant evidence:\n{selected_text}"
         )
 
-    return "\n\n".join(selected_context_parts)
+    return "\n\n".join(verification_parts)

@@ -18,6 +18,8 @@ from app.answer_parser import (
     _normalize_generated_answer,
 )
 from app.answer_verification import (
+    EVIDENCE_SENTENCE_SPLIT_PATTERN,
+    _evidence_tokens,
     _has_strong_lexical_support,
     _build_verification_context,
 )
@@ -49,7 +51,7 @@ OLLAMA_KEEP_ALIVE = "10m"
 OLLAMA_NUM_CTX = 4096
 
 ANSWER_NUM_PREDICT = 224
-OVERVIEW_ANSWER_NUM_PREDICT = 320
+OVERVIEW_ANSWER_NUM_PREDICT = 512
 COMPARISON_ANSWER_NUM_PREDICT = 320
 
 VERIFICATION_NUM_PREDICT = 64
@@ -79,6 +81,105 @@ SENTENCE_SPLIT_PATTERN = re.compile(
 # Question-type detection
 # ---------------------------------------------------------------------
 
+
+# ---------------------------------------------------------------------
+# Generation context optimization
+# ---------------------------------------------------------------------
+
+GENERATION_MAX_ANCHOR_SENTENCES = 3
+GENERATION_NEIGHBOR_SENTENCES = 1
+GENERATION_MIN_OVERLAP_TOKENS = 2
+GENERATION_MIN_QUERY_TOKENS = 2
+GENERATION_MIN_REDUCTION_RATIO = 0.20
+
+
+def _select_generation_sentences(
+    query: str,
+    source_text: str,
+) -> str:
+    """
+    Select relevant sentences for answer generation.
+
+    Original source text is preserved separately for citation
+    and evidence verification.
+    """
+
+    if not isinstance(source_text, str) or not source_text.strip():
+        return ""
+
+    sentences = [
+        sentence.strip()
+        for sentence in EVIDENCE_SENTENCE_SPLIT_PATTERN.split(
+            source_text.strip()
+        )
+        if sentence.strip()
+    ]
+
+    # Avoid unnecessary processing for short passages.
+    if len(sentences) <= 3:
+        return source_text
+
+    query_tokens = _evidence_tokens(query)
+
+    if len(query_tokens) < GENERATION_MIN_QUERY_TOKENS:
+        return source_text
+
+    scored_sentences = []
+
+    for index, sentence in enumerate(sentences):
+        sentence_tokens = _evidence_tokens(sentence)
+
+        overlap = query_tokens.intersection(sentence_tokens)
+
+        if len(overlap) >= GENERATION_MIN_OVERLAP_TOKENS:
+            scored_sentences.append(
+                (len(overlap), index)
+            )
+
+    # No reliable lexical match: preserve the complete passage.
+    if not scored_sentences:
+        return source_text
+
+    # Select the strongest matching sentences.
+    scored_sentences.sort(
+        key=lambda item: (-item[0], item[1])
+    )
+
+    selected_indexes = set()
+
+    for _, anchor_index in scored_sentences[
+        :GENERATION_MAX_ANCHOR_SENTENCES
+    ]:
+        selected_indexes.add(anchor_index)
+
+        # Include neighboring sentences to preserve context.
+        for offset in range(
+            1,
+            GENERATION_NEIGHBOR_SENTENCES + 1,
+        ):
+            previous_index = anchor_index - offset
+            next_index = anchor_index + offset
+
+            if previous_index >= 0:
+                selected_indexes.add(previous_index)
+
+            if next_index < len(sentences):
+                selected_indexes.add(next_index)
+
+    selected_text = "\n".join(
+        sentences[index]
+        for index in sorted(selected_indexes)
+    )
+
+    # Keep the original passage if the reduction is too small.
+    reduction_ratio = (
+        1 - len(selected_text) / len(source_text)
+    )
+
+    if reduction_ratio < GENERATION_MIN_REDUCTION_RATIO:
+        return source_text
+
+    return selected_text
 
 def _get_question_type(query: str) -> str:
     """
@@ -282,11 +383,16 @@ def answer_question(
 
         sources.append(source)
 
+        generation_text = _select_generation_sentences(
+            query=query,
+            source_text=source_text,
+        )
+
         source_context = (
             f"[{source_id}]\n"
             f"Filename: {source['filename']}\n"
             f"PDF pages: {source['pages']}\n"
-            f"Passage:\n{source_text}"
+            f"Passage:\n{generation_text}"
         )
 
         context_parts.append(source_context)

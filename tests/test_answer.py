@@ -8,6 +8,7 @@ import pytest
 from app.answer import _normalize_generated_answer
 from app.answer import _source_ids_in_answer
 from app.answer import _has_strong_lexical_support
+from app.answer import _select_generation_sentences
 
 
 def test_normal_json_answer():
@@ -497,3 +498,107 @@ def test_answer_sentences_does_not_split_after_abbreviation():
     sentences = answer_module._answer_sentences(answer)
 
     assert len(sentences) == 2
+
+def test_generation_context_selects_relevant_sentences():
+    passage = (
+        "Company X was established in South Africa. "
+        "The company had eight software developers. "
+        "All developers had less than three years of "
+        "industry experience. "
+        "The office was located in Pretoria. "
+        "Testing was often postponed until the end of projects. "
+        "The company employed forty-three people."
+    )
+
+    result = _select_generation_sentences(
+        query="What challenges did Company X face with developers?",
+        source_text=passage,
+    )
+
+    assert "eight software developers" in result
+    assert "less than three years" in result
+    assert passage not in result
+
+
+def test_generation_context_preserves_full_passage_without_match():
+    passage = (
+        "The organization operated several regional offices. "
+        "Its annual financial report was published in March. "
+        "The company expanded into three new markets. "
+        "Its headquarters remained in South Africa."
+    )
+
+    result = _select_generation_sentences(
+        query="What were the software testing challenges?",
+        source_text=passage,
+    )
+
+    assert result == passage
+
+
+def test_generation_context_preserves_short_passages():
+    passage = (
+        "Company X had eight developers. "
+        "Testing was frequently postponed."
+    )
+
+    result = _select_generation_sentences(
+        query="What testing challenges did Company X face?",
+        source_text=passage,
+    )
+
+    assert result == passage
+
+
+def test_generation_context_preserves_sentence_order():
+    passage = (
+        "The company had eight developers. "
+        "Testing was frequently postponed. "
+        "The organization lacked dedicated testers. "
+        "The company operated in South Africa. "
+        "The testing environment was inadequate."
+    )
+
+    result = _select_generation_sentences(
+        query="What testing problems did the company face?",
+        source_text=passage,
+    )
+
+    assert result.index("Testing was frequently postponed") < (
+        result.index("lacked dedicated testers")
+    )
+
+def test_generation_context_preserves_passage_with_only_weak_match():
+    passage = (
+        "The company operated several regional offices. "
+        "Its annual financial report was published in March. "
+        "The company expanded into three new markets. "
+        "Its headquarters remained in South Africa."
+    )
+
+    result = _select_generation_sentences(
+        query="What company testing challenges existed?",
+        source_text=passage,
+    )
+
+    assert result == passage
+
+
+def test_generation_context_preserves_original_source():
+    passage = (
+        "Company X had eight developers. "
+        "Testing was frequently postponed. "
+        "The organization lacked dedicated testers. "
+        "The company operated in South Africa. "
+        "The testing environment was inadequate."
+    )
+
+    original_source = passage
+
+    result = _select_generation_sentences(
+        query="What testing problems did the company face?",
+        source_text=passage,
+    )
+
+    assert result
+    assert passage == original_source

@@ -192,3 +192,36 @@ def test_handles_multiple_citation_groups_in_one_sentence():
     assert "[S2]" in result
     assert "Developers lacked industry experience." in result
     assert "Testing was inadequate." in result
+
+def test_preserves_waterfall_evidence_for_overview_answer():
+    answer = (
+        "The software process was not followed consistently [S2]. "
+        "Projects became rushed due to unrealistic deadlines [S2]. "
+        "The company used the Waterfall model, with testing "
+        "scheduled at the end of the process [S2]."
+    )
+
+    source_text = (
+        "The software process is defined, but not executed "
+        "accordingly in each project. "
+        "The reason for not adhering to the defined process "
+        "during projects can be attributed to a lack of historical "
+        "project data which leads to unachievable and unreasonable "
+        "deadlines in current projects. "
+        "The project becomes rushed as it falls more and more behind "
+        "schedule, which in turn leads to shortcuts being taken "
+        "in the process. "
+        "The software process used in this company is the Waterfall "
+        "model, where the software testing phase follows at the "
+        "end of the process. "
+        "Due to the rushed and chaotic nature of all software projects "
+        "at company X, this phase is mostly ignored."
+    )
+
+    result = _build_verification_context(
+        answer=answer,
+        sources=[make_source("S2", source_text)],
+        cited_ids={"S2"},
+    )
+
+    assert "The software process used in this company is the Waterfall model" in result

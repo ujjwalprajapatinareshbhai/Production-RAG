@@ -848,10 +848,12 @@ def answer_question(
 
             return _insufficient_response(query, sources)
 
-        if not supported:
+        if not supported or unsupported_claims:
             logger.warning(
-                "Answer failed evidence verification. "
-                "Unsupported claims: %s",
+                "Answer failed evidence verification or verifier "
+                "returned a contradictory decision. "
+                "Supported: %s | Unsupported claims: %s",
+                supported,
                 unsupported_claims,
             )
 

@@ -58,14 +58,22 @@ def _source_ids_in_answer(answer: str) -> set[str]:
 
 
 def _answer_sentences(answer: str) -> list[str]:
-    """Split an answer into sentence-like units."""
+    """Split an answer into sentence-like units while preserving numbered lists."""
 
     if not isinstance(answer, str) or not answer.strip():
         return []
 
+    # Protect numbered list markers such as "1." and "2."
+    list_marker = "__LIST_MARKER_DOT__"
+    protected_answer = re.sub(
+        r"(?<!\S)(\d+)\.(?=\s)",
+        rf"\1{list_marker}",
+        answer.strip(),
+    )
+
     parts = re.split(
         r"(?<=[.!?])\s+|[\r\n]+",
-        answer.strip(),
+        protected_answer,
     )
 
     abbreviations = {
@@ -82,7 +90,7 @@ def _answer_sentences(answer: str) -> list[str]:
     sentences = []
 
     for part in parts:
-        part = part.strip()
+        part = part.strip().replace(list_marker, ".")
 
         if not part:
             continue

@@ -109,6 +109,84 @@ def _answer_sentences(answer: str) -> list[str]:
 
     return sentences
 
+def _answer_claims(answer: str) -> list[str]:
+    """
+    Split an answer into independently verifiable claims.
+
+    Preserve factual introductory sentences and numbered items.
+    Exclude incomplete list-introduction headings.
+    Keep citations attached only to their original claims.
+    """
+
+    if not isinstance(answer, str) or not answer.strip():
+        return []
+
+    numbered_markers = list(
+        re.finditer(
+            r"(?<!\w)(?<!\d)([1-9]\d{0,2})[.)][ \t]+(?=[A-Z])",
+            answer,
+        )
+    )
+
+    if not numbered_markers:
+        return _answer_sentences(answer)
+
+    introduction = answer[:numbered_markers[0].start()].strip()
+
+    introduction_claims = []
+
+    if introduction:
+        if introduction.endswith(":"):
+            heading_start = introduction.rfind("\n")
+
+            if heading_start == -1:
+                sentence_matches = list(
+                    re.finditer(r"[.!?]\s+", introduction)
+                )
+
+                if sentence_matches:
+                    split_at = sentence_matches[-1].end()
+                    factual_part = introduction[:split_at].strip()
+                else:
+                    factual_part = ""
+            else:
+                factual_part = introduction[:heading_start].strip()
+
+            if factual_part:
+                introduction_claims = _answer_sentences(factual_part)
+        else:
+            introduction_claims = _answer_sentences(introduction)
+
+    numbered_claims = []
+
+    for index, marker in enumerate(numbered_markers):
+        start = marker.end()
+
+        end = (
+            numbered_markers[index + 1].start()
+            if index + 1 < len(numbered_markers)
+            else len(answer)
+        )
+
+        claim = answer[marker.start():end].strip()
+
+        if claim:
+            numbered_claims.append(claim)
+
+    if not numbered_claims:
+        return introduction_claims
+
+    numbered_claims = [
+        re.sub(
+            r"([.!?])\s+(\[S\d+(?:\s*,\s*S\d+)*\])$",
+            r" \2\1",
+            claim,
+        )
+        for claim in numbered_claims
+    ]
+
+    return introduction_claims + numbered_claims
+
 
 def _has_valid_citations(
     answer: str,
@@ -116,7 +194,7 @@ def _has_valid_citations(
 ) -> bool:
     """Require every sentence to end with a correctly placed citation."""
 
-    sentences = _answer_sentences(answer)
+    sentences = _answer_claims(answer)
     cited_ids = _source_ids_in_answer(answer)
 
     if not sentences or not cited_ids:
@@ -264,7 +342,7 @@ def _add_fallback_citations(
     if not isinstance(answer, str) or not answer.strip():
         return None
 
-    sentences = _answer_sentences(answer)
+    sentences = _answer_claims(answer)
 
     if not sentences:
         return None

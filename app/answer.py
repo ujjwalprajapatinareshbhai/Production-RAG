@@ -1,5 +1,6 @@
 ﻿import time
 import logging
+import json
 import re
 from uuid import UUID
 from app.answer_prompts import (
@@ -27,6 +28,7 @@ from app.answer_citations import (
     CITATION_GROUP_PATTERN,
     _source_ids_in_answer,
     _answer_sentences,
+    _answer_claims,
     _has_valid_citations,
     _cite_abstract_sentences,
     _add_fallback_citations,
@@ -54,7 +56,7 @@ ANSWER_NUM_PREDICT = 224
 OVERVIEW_ANSWER_NUM_PREDICT = 512
 COMPARISON_ANSWER_NUM_PREDICT = 320
 
-VERIFICATION_NUM_PREDICT = 64
+VERIFICATION_NUM_PREDICT = 128
 
 
 # ---------------------------------------------------------------------
@@ -712,6 +714,7 @@ def answer_question(
                 )
 
 
+
         # ---------------------------------------------------------
         # Stage 7: Deterministic evidence verification
         # ---------------------------------------------------------
@@ -743,23 +746,101 @@ def answer_question(
         )
 
         # ---------------------------------------------------------
-        # Stage 8: LLM evidence verification
+        # Stage 8: Claim-by-claim LLM evidence verification
         # ---------------------------------------------------------
 
         logger.warning(
-            "========== EVIDENCE VERIFICATION STARTED =========="
-        )
-
-        logger.warning(
-            "Model: %s | Verification context characters: %d | "
-            "Answer characters: %d | Max output tokens: %d",
-            settings.ollama_model,
-            len(verification_context),
-            len(answer),
-            VERIFICATION_NUM_PREDICT,
+            "========== CLAIM-BY-CLAIM VERIFICATION STARTED =========="
         )
 
         verification_started = time.perf_counter()
+
+        claims = _answer_claims(answer)
+
+        if not claims:
+            logger.warning(
+                "No verifiable claims were extracted from the answer."
+            )
+            return _insufficient_response(query, sources)
+
+        known_source_ids = {
+            source["source_id"]
+            for source in sources
+        }
+
+        claim_records = []
+        claim_evidence_sections = []
+
+        for index, claim in enumerate(claims, start=1):
+            claim_id = f"C{index}"
+            claim_cited_ids = _source_ids_in_answer(claim)
+
+            # Every claim must have valid citations.
+            if (
+                not claim_cited_ids
+                or not claim_cited_ids.issubset(known_source_ids)
+            ):
+                logger.warning(
+                    "Claim %s has missing or invalid citations: %s",
+                    claim_id,
+                    sorted(claim_cited_ids),
+                )
+                return _insufficient_response(query, sources)
+
+            claim_records.append(
+                {
+                    "claim_id": claim_id,
+                    "claim": claim,
+                    "cited_source_ids": sorted(claim_cited_ids),
+                }
+            )
+
+            claim_context = _build_verification_context(
+                answer=claim,
+                sources=sources,
+                cited_ids=claim_cited_ids,
+            )
+
+            # Safety fallback for an individual claim.
+            if not claim_context.strip():
+                claim_context = "\n\n".join(
+                    (
+                        f"[{source['source_id']}]\n"
+                        f"Filename: {source['filename']}\n"
+                        f"PDF pages: {source['pages']}\n"
+                        f"Passage:\n{source['text']}"
+                    )
+                    for source in sources
+                    if source["source_id"] in claim_cited_ids
+                )
+
+            if not claim_context.strip():
+                logger.warning(
+                    "No evidence context available for claim %s.",
+                    claim_id,
+                )
+                return _insufficient_response(query, sources)
+
+            claim_evidence_sections.append(
+                f"Claim ID: {claim_id}\n"
+                f"Claim: {claim}\n"
+                f"Cited source IDs: {sorted(claim_cited_ids)}\n"
+                f"Evidence:\n{claim_context}"
+            )
+
+        claims_payload = json.dumps(
+            claim_records,
+            ensure_ascii=False,
+        )
+
+        verification_context = "\n\n".join(
+            claim_evidence_sections
+        )
+
+        logger.warning(
+            "Claims submitted for verification: %d",
+            len(claim_records),
+        )
 
         verification_response = client.chat(
             model=settings.ollama_model,
@@ -779,10 +860,11 @@ def answer_question(
                     "role": "user",
                     "content": (
                         f"Question:\n{query}\n\n"
-                        f"Proposed answer:\n{answer}\n\n"
-                        f"Cited source IDs: {sorted(cited_ids)}\n\n"
-                        f"Relevant evidence passages:\n"
-                        f"<context>\n{verification_context}\n</context>"
+                        f"Claims to verify:\n{claims_payload}\n\n"
+                        f"Relevant evidence for each claim:\n"
+                        f"<context>\n"
+                        f"{verification_context}\n"
+                        f"</context>"
                     ),
                 },
             ],
@@ -793,83 +875,110 @@ def answer_question(
         )
 
         logger.warning(
-            "========== EVIDENCE VERIFICATION COMPLETED =========="
-        )
-
-        logger.warning(
-            "Evidence verification took %.2f seconds.",
+            "Claim-by-claim verification took %.2f seconds.",
             verification_elapsed,
         )
 
         _log_ollama_metrics(
             verification_response,
-            "EVIDENCE VERIFICATION",
+            "CLAIM-BY-CLAIM EVIDENCE VERIFICATION",
         )
 
         raw_verification = verification_response.message.content
 
-        logger.info(
-            "Evidence verification received. Response characters: %d",
-            len(raw_verification) if isinstance(raw_verification, str) else 0,
-        )
 
         try:
             verification = _parse_json(raw_verification)
 
         except (ValueError, TypeError):
             logger.warning(
-                "LLM evidence verification returned invalid JSON. "
+                "Verifier returned invalid JSON. "
                 "Treating the answer as unsupported."
-                )
-
+            )
             return _insufficient_response(query, sources)
 
-        supported = verification.get("supported")
-        unsupported_claims = verification.get("unsupported_claims")
-
-        logger.warning(
-            "VERIFICATION DECISION: supported=%s | "
-            "unsupported_claims=%s",
-            supported,
-            unsupported_claims,
+        results = (
+            verification.get("results")
+            if isinstance(verification, dict)
+            else None
         )
 
-        if (
-            not isinstance(supported, bool)
-            or not isinstance(unsupported_claims, list)
-            or not all(
-                isinstance(claim, str)
-                for claim in unsupported_claims
+        if not isinstance(results, list):
+            logger.warning(
+                "Verifier returned an invalid results field."
             )
+            return _insufficient_response(query, sources)
+
+        expected_claim_ids = {
+            record["claim_id"]
+            for record in claim_records
+        }
+
+        received_claim_ids = []
+
+        for result in results:
+            if not isinstance(result, dict):
+                logger.warning(
+                    "Verifier returned a malformed claim result."
+                )
+                return _insufficient_response(query, sources)
+
+            claim_id = result.get("claim_id")
+            supported = result.get("supported")
+
+            if (
+                not isinstance(claim_id, str)
+                or not isinstance(supported, bool)
+            ):
+                logger.warning(
+                    "Verifier returned invalid claim result fields."
+                )
+                return _insufficient_response(query, sources)
+
+            received_claim_ids.append(claim_id)
+
+        # Require exactly one verdict for every expected claim.
+        if (
+            len(received_claim_ids) != len(expected_claim_ids)
+            or len(set(received_claim_ids)) != len(received_claim_ids)
+            or set(received_claim_ids) != expected_claim_ids
         ):
             logger.warning(
-                "Verifier returned invalid structured fields."
+                "Verifier claim coverage mismatch. "
+                "Expected=%s | Received=%s",
+                sorted(expected_claim_ids),
+                received_claim_ids,
             )
-
             return _insufficient_response(query, sources)
 
-        if not supported or unsupported_claims:
+        unsupported_ids = [
+            result["claim_id"]
+            for result in results
+            if result["supported"] is False
+        ]
+
+        logger.warning(
+            "CLAIM VERIFICATION DECISION: "
+            "Total=%d | Unsupported=%s",
+            len(results),
+            unsupported_ids,
+        )
+
+        # Fail closed: every claim must be supported.
+        if unsupported_ids:
             logger.warning(
-                "Answer failed evidence verification or verifier "
-                "returned a contradictory decision. "
-                "Supported: %s | Unsupported claims: %s",
-                supported,
-                unsupported_claims,
+                "Answer rejected because one or more claims "
+                "were not supported by their cited evidence."
             )
-
             return _insufficient_response(query, sources)
+
+        logger.warning(
+            "========== CLAIM-BY-CLAIM VERIFICATION PASSED =========="
+        )
 
         # ---------------------------------------------------------
         # Stage 9: Return verified answer
         # ---------------------------------------------------------
-
-        logger.warning(
-            "LLM EVIDENCE VERIFICATION PASSED."
-        )
-
-        logger.warning(
-            "========== ANSWER PIPELINE COMPLETED =========="
-        )
 
         return {
             "question": query,
@@ -882,5 +991,4 @@ def answer_question(
         logger.exception(
             "Answer generation or verification failed."
         )
-
         raise

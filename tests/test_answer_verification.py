@@ -4,6 +4,7 @@ from app.answer_verification import (
     _build_verification_context,
 )
 
+from app.answer_citations import _answer_claims
 
 def make_source(source_id, text):
     return {
@@ -225,3 +226,104 @@ def test_preserves_waterfall_evidence_for_overview_answer():
     )
 
     assert "The software process used in this company is the Waterfall model" in result
+
+
+def test_splits_numbered_list_into_individual_claims():
+    from app.answer_citations import _answer_claims
+
+    answer = (
+        "Company X faced several challenges:\n"
+        "1. Lack of testing education [S1].\n"
+        "2. Inadequate test environments [S2].\n"
+        "3. Weak software development processes [S1, S2]."
+    )
+
+    claims = _answer_claims(answer)
+
+    assert len(claims) == 3
+    assert "Lack of testing education [S1]." in claims[0]
+    assert "Inadequate test environments [S2]." in claims[1]
+    assert "Weak software development processes [S1, S2]." in claims[2]
+
+def test_preserves_citations_when_splitting_numbered_list():
+    from app.answer_citations import _answer_claims
+
+    answer = (
+        "Challenges included:\n"
+        "1. Lack of testing education.\n"
+        "2. Inadequate test environments [S1, S2]."
+    )
+
+    claims = _answer_claims(answer)
+
+    assert len(claims) == 2
+    assert "[S1, S2]" not in claims[0]
+    assert "[S1, S2]" in claims[1]
+
+
+def test_keeps_normal_sentences_as_individual_claims():
+    from app.answer_citations import _answer_claims
+
+    answer = (
+        "Developers lacked industry experience [S1]. "
+        "Testing occurred late [S2]."
+    )
+
+    claims = _answer_claims(answer)
+
+    assert len(claims) == 2
+    assert "[S1]" in claims[0]
+    assert "[S2]" in claims[1]
+
+def test_does_not_treat_years_as_numbered_list_items():
+    from app.answer_citations import _answer_claims
+
+    answer = (
+        "The report was published in 2020. "
+        "Company X had eight developers [S1]."
+    )
+
+    claims = _answer_claims(answer)
+
+    assert len(claims) == 1
+    assert "2020" in claims[0]
+    assert "eight developers" in claims[0]
+
+def test_preserves_introductory_sentence_before_numbered_list():
+    from app.answer_citations import _answer_claims
+
+    answer = (
+        "Company X had serious quality problems [S1]. "
+        "The main challenges were:\n"
+        "1. Lack of testing education [S2].\n"
+        "2. Inadequate test environments [S3]."
+    )
+
+    claims = _answer_claims(answer)
+
+    assert len(claims) == 3
+    assert "serious quality problems" in claims[0]
+    assert "Lack of testing education" in claims[1]
+    assert "Inadequate test environments" in claims[2]
+
+def test_splits_inline_numbered_list_into_individual_claims():
+    from app.answer_citations import _answer_claims
+
+    answer = (
+        "Company X faced challenges in software development "
+        "and testing, including: "
+        "1. Lack of tertiary testing education, "
+        "2. Insufficient test cases, "
+        "3. Poor management of test environments, and "
+        "4. Weaknesses in the software process used by the company "
+        "[S3, S2]."
+    )
+
+    claims = _answer_claims(answer)
+
+    assert len(claims) == 4
+    assert "Lack of tertiary testing education" in claims[0]
+    assert "Insufficient test cases" in claims[1]
+    assert "Poor management of test environments" in claims[2]
+    assert "Weaknesses in the software process" in claims[3]
+    assert "[S3, S2]" in claims[3]

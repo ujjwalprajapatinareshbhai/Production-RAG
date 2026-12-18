@@ -319,8 +319,12 @@ def test_llm_verification_runs_when_deterministic_check_passes(
     }
 
     verification_response = {
-        "supported": True,
-        "unsupported_claims": [],
+        "results": [
+            {
+                "claim_id": "C1",
+                "supported": True,
+            }
+        ],
     }
 
     class FakeOllamaClient:
@@ -394,9 +398,11 @@ def test_llm_verification_rejects_contradictory_response(
     }
 
     verification_response = {
-        "supported": True,
-        "unsupported_claims": [
-            "The number of developers is not supported."
+        "results": [
+            {
+                "claim_id": "C1",
+                "supported": False,
+            }
         ],
     }
 
@@ -471,8 +477,12 @@ def test_llm_verification_runs_when_deterministic_check_fails(
     }
 
     verification_response = {
-        "supported": True,
-        "unsupported_claims": [],
+        "results": [
+        {
+            "claim_id": "C1",
+            "supported": True,
+        }
+        ],
     }
 
     class FakeOllamaClient:
@@ -533,6 +543,107 @@ def test_llm_verification_runs_when_deterministic_check_fails(
     assert fake_client.call_count == 2
     assert result["insufficient_evidence"] is False
     assert result["answer"] == generation_response["answer"]
+
+
+
+@pytest.mark.parametrize(
+    "verification_response",
+    [
+        # Missing verdict: no result for C1.
+        {"results": []},
+
+        # Duplicate verdict: C1 appears twice.
+        {
+            "results": [
+                {"claim_id": "C1", "supported": True},
+                {"claim_id": "C1", "supported": True},
+            ]
+        },
+
+        # Unexpected verdict: C2 was never submitted.
+        {
+            "results": [
+                {"claim_id": "C2", "supported": True},
+            ]
+        },
+
+        # Invalid supported type: must be a Boolean.
+        {
+            "results": [
+                {"claim_id": "C1", "supported": "true"},
+            ]
+        },
+
+        # Invalid results type: must be a list.
+        {"results": {"claim_id": "C1", "supported": True}},
+    ],
+)
+def test_llm_verification_rejects_malformed_claim_verdicts(
+    monkeypatch,
+    verification_response,
+):
+    generation_response = {
+        "answer": "Company X had eight software developers [S1].",
+        "insufficient_evidence": False,
+    }
+
+    class FakeOllamaClient:
+        def __init__(self):
+            self.call_count = 0
+
+        def chat(self, **kwargs):
+            self.call_count += 1
+
+            if self.call_count == 1:
+                content = json.dumps(generation_response)
+            else:
+                content = json.dumps(verification_response)
+
+            return SimpleNamespace(
+                message=SimpleNamespace(content=content)
+            )
+
+    fake_client = FakeOllamaClient()
+
+    monkeypatch.setattr(
+        answer_module,
+        "search_documents",
+        lambda **kwargs: [
+            {
+                "text": "Company X had eight software developers.",
+                "filename": "company-report.pdf",
+                "document_id": "document-1",
+                "source_pages": [1],
+                "chunk_id": "chunk-1",
+            }
+        ],
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_create_ollama_client",
+        lambda: fake_client,
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_has_strong_lexical_support",
+        lambda **kwargs: False,
+    )
+
+    monkeypatch.setattr(
+        answer_module,
+        "_log_ollama_metrics",
+        lambda *args, **kwargs: None,
+    )
+
+    result = answer_module.answer_question(
+        tenant_id=uuid4(),
+        query="How many software developers did Company X have?",
+    )
+
+    assert fake_client.call_count == 2
+    assert result["insufficient_evidence"] is True
 
 @pytest.mark.parametrize(
     "answer",

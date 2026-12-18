@@ -10,6 +10,7 @@ from app.answer_citations import (
 logger = logging.getLogger(__name__)
 
 
+
 # ---------------------------------------------------------------------
 # Evidence extraction configuration
 # ---------------------------------------------------------------------
@@ -46,6 +47,7 @@ EVIDENCE_STOPWORDS = {
 # ---------------------------------------------------------------------
 # Evidence token extraction
 # ---------------------------------------------------------------------
+
 
 def _evidence_tokens(text: str) -> set[str]:
     """Extract evidence tokens, retaining numbers and short entities."""
